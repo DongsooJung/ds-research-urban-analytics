@@ -16,6 +16,43 @@ def archive(tmp_path, rows):
 def row(code='11110515', total='28.00'):
     return ['20260930','23',code,total]+['1.00']*28
 
+def quoted(values):
+    return [f'"{v}"' for v in values]
+
+def test_mixed_per_file_delimiters_are_detected(tmp_path):
+    # 2026-10 official archive: most days ';', days 10/11/13/14 ',' with quoted, unpadded codes.
+    stream=io.BytesIO()
+    with zipfile.ZipFile(stream,'w') as z:
+        for day,delimiter in [(29,';'),(30,',')]:
+            lines=[','.join(HEADER)]
+            for hour in range(24):
+                values=row();values[:2]=[f'202610{day}',f'{hour:02d}']
+                if delimiter==',': values[2]='11110515'
+                lines.append(delimiter.join(quoted(values)))
+            z.writestr(f'250_LOCAL_RESD_ADMDONG_202610{day}.csv',('\n'.join(lines)+'\n').encode('cp949'))
+    file=tmp_path/'mixed.zip';file.write_bytes(stream.getvalue())
+    result=import_archive(file,'202610',strict_month=False)
+    assert result['validation']['rows_checked']==48
+    assert result['validation']['date_hours']==48
+    assert result['reference_date']=='20261030' and result['reference_hour']=='23'
+    assert result['dong_count']==1 and result['total_population_exact']=='28.00'
+
+def test_semicolon_row_is_not_read_as_a_single_comma_field(tmp_path):
+    values=row()
+    assert len([v for v in values])==32
+    body=','.join(HEADER)+'\n'+';'.join(values)+'\n'
+    stream=io.BytesIO()
+    with zipfile.ZipFile(stream,'w') as z:z.writestr('250_LOCAL_RESD_ADMDONG_20260930.csv',body.encode('cp949'))
+    file=tmp_path/'semicolon.zip';file.write_bytes(stream.getvalue())
+    assert import_archive(file,'202609',strict_month=False)['dong_count']==1
+
+def test_unknown_row_delimiter_is_rejected(tmp_path):
+    body=','.join(HEADER)+'\n'+'|'.join(row())+'\n'
+    stream=io.BytesIO()
+    with zipfile.ZipFile(stream,'w') as z:z.writestr('250_LOCAL_RESD_ADMDONG_20260930.csv',body.encode('cp949'))
+    file=tmp_path/'broken.zip';file.write_bytes(stream.getvalue())
+    with pytest.raises(ValueError,match='row width changed'):import_archive(file,'202609',strict_month=False)
+
 def test_suppressed_age_is_preserved_and_never_a_zero_or_rate(tmp_path):
     values=row();values[4]='*'
     result=import_archive(archive(tmp_path,[values]),'202609',strict_month=False)
