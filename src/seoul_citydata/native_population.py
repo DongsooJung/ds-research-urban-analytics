@@ -4,6 +4,7 @@ import calendar
 import csv
 import hashlib
 import io
+import itertools
 import re
 import zipfile
 from collections import Counter, defaultdict
@@ -14,6 +15,8 @@ DATASET_URL = "https://data.seoul.go.kr/dataList/OA-23016/A/1/datasetView.do"
 AGES = ["0~9세", "10~14세", "15~19세", "20~24세", "25~29세", "30~34세", "35~39세", "40~44세", "45~49세", "50~54세", "55~59세", "60~64세", "65~69세", "70세 이상"]
 HEADER = ["일자", "시간", "행정동코드", "생활인구합계"] + [sex + " " + age for sex in ("남자", "여자") for age in AGES]
 
+DELIMITERS = (";", ",")
+
 def number(value: str) -> Decimal:
     try:
         parsed = Decimal(value)
@@ -22,6 +25,25 @@ def number(value: str) -> Decimal:
     if not parsed.is_finite() or parsed < 0:
         raise ValueError("Population must be finite and nonnegative")
     return parsed
+
+def parse_header(line: str) -> list:
+    """The header is comma-delimited in the records seen so far, but detect it too."""
+    for delimiter in DELIMITERS:
+        values = next(csv.reader([line], delimiter=delimiter))
+        if values == HEADER:
+            return values
+    raise ValueError("Native source schema changed")
+
+def detect_delimiter(line: str, day: str) -> str:
+    """The official archive mixes per-file delimiters (2026-10: 27 files ';', 4 files ',').
+
+    Pick the delimiter that yields a full-width row whose date field is the member's day.
+    """
+    for delimiter in DELIMITERS:
+        values = next(csv.reader([line], delimiter=delimiter))
+        if len(values) == len(HEADER) and values[0].strip() == day:
+            return delimiter
+    raise ValueError("Native source row width changed")
 
 def import_archive(file: Path, month: str, *, strict_month: bool = True) -> dict:
     if not re.fullmatch(r"20\d{2}(0[1-9]|1[0-2])", month):
@@ -42,10 +64,14 @@ def import_archive(file: Path, month: str, *, strict_month: bool = True) -> dict
             members.append(member)
             with archive.open(member) as stream:
                 text = io.TextIOWrapper(stream, encoding="cp949")
-                if next(csv.reader([next(text)])) != HEADER:
-                    raise ValueError("Native source schema changed")
-                # The official archive uses a comma header and semicolon data rows.
-                for values in csv.reader(text, delimiter=";"):
+                parse_header(next(text))
+                # The official archive starts with a comma header; data rows are mostly
+                # semicolon-delimited but some days switch to commas (2026-10: 10, 11, 13, 14).
+                first = next(text, None)
+                if first is None:
+                    raise ValueError("Native source has no data rows")
+                delimiter = detect_delimiter(first, match[1])
+                for values in csv.reader(itertools.chain([first], text), delimiter=delimiter):
                     if not values:
                         continue
                     if len(values) != len(HEADER):
