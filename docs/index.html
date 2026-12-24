@@ -260,6 +260,15 @@
     </div>
   </div>
   <div class="grid">
+    <div class="panel full" id="hubRoot">
+      <h2>✈️ 김포공항·교통거점 혼잡도</h2>
+      <div class="cap">김포공항 국내선 혼잡도를 찾는 분을 위한 서울시 실시간 도시데이터 '김포공항' 권역(공항 일대 추정 유동인구) 기준입니다. 국내선 출국장 보안검색 대기시간(한국공항공사)과는 다른 지표이며, 추정 인구는 중앙값(명)입니다. 상위 15곳 밖에 있어도 여기에 표시합니다.</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>지역</th><th>혼잡도</th><th>추정 인구(명)</th><th>갱신 시각</th></tr></thead>
+        <tbody id="hubBoard"></tbody></table></div>
+    </div>
+  </div>
+  <div class="grid">
     <div class="panel"><h2>연령대 분포</h2><div class="cap">인구 가중 평균(%)</div>
       <div class="chart-box" style="height:260px"><canvas id="ageChart" role="img" aria-label="연령대별 유동인구 비율"></canvas></div></div>
     <div class="panel"><h2>혼잡–환경 상관</h2><div class="cap">혼잡 점수와 환경 지표의 상관계수</div>
@@ -321,6 +330,15 @@ function render(D){
       scales:{x:{ticks:{color:'#8892b0',callback:v=>fmt(v)},grid:{color:'#1e2547'}},
         y:{ticks:{color:'#b4c2f5',font:{size:11}},grid:{display:false}}}}
   });
+
+  const hubRows=(D.areas||[]).filter(x=>x.category==='교통거점').sort((a,b)=>
+    (b.area==='김포공항')-(a.area==='김포공항')||(b.ppltn||0)-(a.ppltn||0));
+  const hubStamp=(D.meta&&D.meta.data_updated_at)||snap||'—';
+  document.getElementById('hubBoard').innerHTML=hubRows.length
+    ? hubRows.map(x=>`<tr><td><b>${x.area==='김포공항'?'✈️ ':''}${esc(x.area)}</b></td>`+
+        `<td><span class="dot" style="background:${LVL[x.level]||'#888'}"></span> ${esc(x.level||'—')}</td>`+
+        `<td>${x.ppltn==null?'—':fmt(x.ppltn)}</td><td>${esc(hubStamp)}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="muted">교통거점 데이터는 다음 자동 갱신부터 표시됩니다.</td></tr>';
 
   charts.age=new Chart(document.getElementById('ageChart'),{
     type:'bar',
