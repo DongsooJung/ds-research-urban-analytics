@@ -47,6 +47,11 @@ class TestBuildData:
         ppltns = [r["ppltn"] for r in d["ranking"]]
         assert ppltns == sorted(ppltns, reverse=True)
 
+    def test_areas_include_all(self, df):
+        d = build_dashboard_data(df)
+        assert {a["area"] for a in d["areas"]} == set(df["area"])
+        assert d["areas"][0]["category"] == "관광특구"
+
     def test_age_length(self, df):
         d = build_dashboard_data(df)
         assert len(d["age"]) == 8
@@ -120,6 +125,8 @@ class TestPagesDashboard:
         assert "서울 밖에서 유입된 생활인구" in html
         assert "movementOriginBoard" in html
         assert "movementDestinationBoard" in html
+        assert "김포공항·교통거점 혼잡도" in html
+        assert "hubBoard" in html
         assert "__ADMIN_URL__" not in html  # placeholder 치환됨
         assert "actions/workflows/refresh.yml" in html  # 관리자 링크
 
