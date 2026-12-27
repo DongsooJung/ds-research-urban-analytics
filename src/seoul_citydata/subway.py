@@ -10,6 +10,7 @@ import os
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 BASE_URL = "http://swopenAPI.seoul.go.kr/api/subway"
@@ -38,6 +39,19 @@ LINE_COLORS: dict[str, str] = {
 }
 
 NEAR_ARRIVAL_CODES = {"0", "1", "2", "3", "4", "5"}
+
+# 막차가 끊기고 첫차가 나오기 전. 이 시간대에는 도착정보가 거의 없어 품질 기준(6개 역)을 못 맞춘다.
+KST = timezone(timedelta(hours=9))
+NIGHT_GAP_START_HOUR = 1
+NIGHT_GAP_END_HOUR = 5
+
+
+def in_subway_night_gap(now: datetime | None = None) -> bool:
+    """막차 종료~첫차 전(01:00 이상 05:00 미만, Asia/Seoul)인지 돌려준다."""
+    current = now or datetime.now(KST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KST)
+    return NIGHT_GAP_START_HOUR <= current.astimezone(KST).hour < NIGHT_GAP_END_HOUR
 
 
 class SubwayAPIError(RuntimeError):
@@ -217,3 +231,20 @@ def build_subway_dashboard_data(
             "freshness_field": "recptnDt",
         },
     }
+
+
+def subway_fallback_data(
+    existing_dashboard: dict[str, Any] | None,
+    responses: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any] | None:
+    """지하철 품질 미달(심야) 때 대시보드에 남길 지하철 데이터.
+
+    직전 대시보드의 지하철 데이터가 있으면 그대로 유지하고, 없으면 이번에 받은 일부 역으로
+    집계한다. 받은 역도 없으면 None(대시보드에서 지하철 영역을 숨김).
+    """
+    existing = (existing_dashboard or {}).get("subway")
+    if isinstance(existing, dict) and existing.get("board"):
+        return existing
+    if any(responses.get(station) for station in MONITORED_STATIONS):
+        return build_subway_dashboard_data(responses)
+    return None

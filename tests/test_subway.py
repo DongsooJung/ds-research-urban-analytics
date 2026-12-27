@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,8 @@ from seoul_citydata.subway import (  # noqa: E402
     build_subway_dashboard_data,
     fetch_station_arrivals,
     get_subway_api_key,
+    in_subway_night_gap,
+    subway_fallback_data,
 )
 
 
@@ -107,3 +110,70 @@ class TestDashboardData:
         assert source["service"] == "realtimeStationArrival"
         assert source["url"] == SOURCE_URL
         assert source["portal"] == "서울 열린데이터광장"
+
+
+KST = timezone(timedelta(hours=9))
+
+
+class TestNightGap:
+    @pytest.mark.parametrize(
+        ("hour", "minute", "expected"),
+        [
+            (0, 59, False),
+            (1, 0, True),
+            (2, 0, True),
+            (3, 2, True),
+            (4, 17, True),
+            (4, 59, True),
+            (5, 0, False),
+            (6, 44, False),
+            (17, 46, False),
+            (23, 52, False),
+        ],
+    )
+    def test_kst_window_0100_to_0500(self, hour, minute, expected):
+        now = datetime(2026, 12, 27, hour, minute, tzinfo=KST)
+        assert in_subway_night_gap(now) is expected
+
+    def test_utc_input_is_converted_to_kst(self):
+        # 2026-12-26 18:02 UTC = 2026-12-27 03:02 KST (실패했던 심야 실행)
+        assert in_subway_night_gap(datetime(2026, 12, 26, 18, 2, tzinfo=timezone.utc)) is True
+        # 2026-12-27 07:46 UTC = 16:46 KST
+        assert in_subway_night_gap(datetime(2026, 12, 27, 7, 46, tzinfo=timezone.utc)) is False
+
+    def test_naive_datetime_is_read_as_kst(self):
+        assert in_subway_night_gap(datetime(2026, 12, 27, 3, 0)) is True
+        assert in_subway_night_gap(datetime(2026, 12, 27, 15, 0)) is False
+
+
+class TestFallbackData:
+    def test_keeps_previous_subway_block_when_it_has_board(self):
+        previous = {"subway": {"board": [{"station": "강남"}], "updated_at": "2026-12-26 23:52:00"}}
+        assert subway_fallback_data(previous, {}) is previous["subway"]
+
+    def test_builds_from_partial_responses_when_no_previous_block(self):
+        partial = {
+            "강남": [
+                {
+                    "subwayId": "1002",
+                    "updnLine": "상행",
+                    "trainLineNm": "성수행 - 강남방면",
+                    "statnNm": "강남",
+                    "btrainSttus": "일반",
+                    "barvlDt": "120",
+                    "btrainNo": "2001",
+                    "recptnDt": "2026-12-27 04:10:00",
+                    "arvlCd": "3",
+                    "arvlMsg2": "2분 후",
+                    "arvlMsg3": "역삼",
+                }
+            ]
+        }
+        data = subway_fallback_data({}, partial)
+        assert data is not None
+        assert data["station_count"] == 1
+        assert data["board_count"] == 1
+
+    def test_returns_none_when_no_previous_and_no_responses(self):
+        assert subway_fallback_data({}, {}) is None
+        assert subway_fallback_data(None, {"강남": []}) is None
