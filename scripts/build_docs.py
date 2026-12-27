@@ -45,6 +45,8 @@ from seoul_citydata.subway import (  # noqa: E402
     MONITORED_STATIONS,
     build_subway_dashboard_data,
     fetch_many_station_arrivals,
+    in_subway_night_gap,
+    subway_fallback_data,
 )
 from seoul_citydata.viz import write_pages_dashboard  # noqa: E402
 
@@ -116,13 +118,33 @@ def main(argv=None) -> int:
     subway_responses = fetch_many_station_arrivals(MONITORED_STATIONS, subway_key)
     subway_ok = sum(1 for station in MONITORED_STATIONS if subway_responses.get(station))
     min_subway_stations = 6
+    subway_kept = False
     if subway_ok < min_subway_stations:
-        print(
-            f"::error::지하철 수집 품질 검증 실패: {subway_ok}/{len(MONITORED_STATIONS)}개 역 "
-            f"(최소 {min_subway_stations}개 필요). 기존 대시보드를 보존합니다."
-        )
-        return 1
-    subway_data = build_subway_dashboard_data(subway_responses)
+        if in_subway_night_gap():
+            # 막차 종료~첫차 전 심야에는 도착정보가 거의 없어 품질 기준을 못 맞춘다.
+            # 워크플로를 깨뜨리지 않고 지하철만 기존 데이터로 유지한 채 나머지를 갱신한다.
+            subway_data = subway_fallback_data(existing_dashboard, subway_responses)
+            subway_kept = True
+            previous_subway = existing_dashboard.get("subway") if isinstance(existing_dashboard, dict) else None
+            if subway_data is None:
+                note = "유지할 지하철 정보 없음"
+            elif subway_data is previous_subway:
+                note = "직전 대시보드 지하철 정보 유지"
+            else:
+                note = f"이번에 받은 {subway_ok}개 역으로 집계"
+            print(
+                f"::warning::지하철 수집 품질 미달: {subway_ok}/{len(MONITORED_STATIONS)}개 역 "
+                f"(최소 {min_subway_stations}개). 막차 종료 심야 시간대(01:00~05:00 KST)라 "
+                f"워크플로를 실패시키지 않고 계속합니다 — {note}."
+            )
+        else:
+            print(
+                f"::error::지하철 수집 품질 검증 실패: {subway_ok}/{len(MONITORED_STATIONS)}개 역 "
+                f"(최소 {min_subway_stations}개 필요). 기존 대시보드를 보존합니다."
+            )
+            return 1
+    else:
+        subway_data = build_subway_dashboard_data(subway_responses)
 
     print("[mobility] 서울 전역 따릉이·시영주차장 실시간 정보 수집 중...", flush=True)
     try:
@@ -213,9 +235,13 @@ def main(argv=None) -> int:
     )
     # Jekyll 비활성화 파일 보장
     Path(args.docs, ".nojekyll").touch()
+    subway_label = (
+        f"{subway_ok}/{len(MONITORED_STATIONS)}개 역(심야 유지)"
+        if subway_kept else f"{subway_ok}/{len(MONITORED_STATIONS)}개 역"
+    )
     print(
         f"[OK] 도시 {ok}/{len(ALL_AREAS)}개 지역·지하철 "
-        f"{subway_ok}/{len(MONITORED_STATIONS)}개 역·따릉이 {len(bike_rows)}개 대여소·"
+        f"{subway_label}·따릉이 {len(bike_rows)}개 대여소·"
         f"시영주차장 {len(parking_rows)}곳·생활인구 {len(population_rows)}개 행정동 "
         f"·유입 생활인구 {movement_data['reference_date']} 기준 → {idx}, {data}"
     )
