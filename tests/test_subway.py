@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from urllib.error import URLError
 
 import pytest
 
@@ -14,8 +15,10 @@ from seoul_citydata.subway import (  # noqa: E402
     SubwayAPIError,
     build_arrival_url,
     build_subway_dashboard_data,
+    fetch_many_station_arrivals,
     fetch_station_arrivals,
     get_subway_api_key,
+    resolve_subway_data,
 )
 
 
@@ -82,7 +85,7 @@ class TestHelpers:
 
         monkeypatch.setattr("urllib.request.urlopen", lambda *_args, **_kwargs: Response())
         with pytest.raises(SubwayAPIError, match="ERROR-301"):
-            fetch_station_arrivals("강남", api_key="BAD")
+            fetch_station_arrivals("강남", api_key="BAD", tries=1)
 
 
 class TestDashboardData:
@@ -107,3 +110,83 @@ class TestDashboardData:
         assert source["service"] == "realtimeStationArrival"
         assert source["url"] == SOURCE_URL
         assert source["portal"] == "서울 열린데이터광장"
+
+
+class TestRetries:
+    @staticmethod
+    def _response():
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                payload = {"realtimeArrivalList": [arrival("강남", "1002", "외선", "전역 출발", "80", "3", "2001", "2026-07-19 09:00:01")]}
+                return json.dumps(payload).encode()
+
+        return Response()
+
+    def test_fetch_retries_then_succeeds(self, monkeypatch):
+        calls = []
+
+        def fake_urlopen(*_args, **_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise URLError("timed out")
+            return self._response()
+
+        sleeps = []
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        monkeypatch.setattr("time.sleep", sleeps.append)
+        rows = fetch_station_arrivals("강남", api_key="K", tries=2, backoff=1.0)
+        assert len(rows) == 1
+        assert len(calls) == 2
+        assert sleeps == [1.0]
+
+    def test_fetch_gives_up_after_tries(self, monkeypatch):
+        calls = []
+
+        def fake_urlopen(*_args, **_kwargs):
+            calls.append(1)
+            raise URLError("down")
+
+        sleeps = []
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+        monkeypatch.setattr("time.sleep", sleeps.append)
+        with pytest.raises(SubwayAPIError, match="도착정보 요청 실패"):
+            fetch_station_arrivals("강남", api_key="K", tries=3, backoff=0.5)
+        assert len(calls) == 3
+        assert sleeps == [0.5, 1.0]
+
+    def test_fetch_many_reports_failed_station(self, monkeypatch):
+        def fake_fetch(station, api_key=None, limit=6, **_kwargs):
+            if station == "잠실":
+                raise SubwayAPIError("잠실: INFO-200")
+            return [{"subwayId": "1002"}]
+
+        monkeypatch.setattr("seoul_citydata.subway.fetch_station_arrivals", fake_fetch)
+        errors = []
+        result = fetch_many_station_arrivals(
+            ["강남", "잠실"], "K", on_error=lambda station, exc: errors.append((station, str(exc)))
+        )
+        assert list(result) == ["강남"]
+        assert errors == [("잠실", "잠실: INFO-200")]
+
+
+class TestResolveSubwayData:
+    def test_uses_fresh_data_when_enough_stations(self, responses):
+        data, status = resolve_subway_data(responses, None, min_stations=2)
+        assert status == "fresh"
+        assert data["station_count"] == 2
+
+    def test_keeps_existing_data_when_collection_falls_short(self):
+        existing = {"station_count": 8, "updated_at": "2026-12-27 06:50:14", "board": [{}]}
+        data, status = resolve_subway_data({}, existing, min_stations=6)
+        assert status == "reused"
+        assert data is existing
+
+    def test_missing_when_nothing_can_be_reused(self):
+        assert resolve_subway_data({}, None, min_stations=6) == (None, "missing")
+        assert resolve_subway_data({}, {"station_count": 0}, min_stations=6) == (None, "missing")

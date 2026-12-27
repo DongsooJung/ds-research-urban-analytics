@@ -43,8 +43,8 @@ from seoul_citydata.population import (  # noqa: E402
 )
 from seoul_citydata.subway import (  # noqa: E402
     MONITORED_STATIONS,
-    build_subway_dashboard_data,
     fetch_many_station_arrivals,
+    resolve_subway_data,
 )
 from seoul_citydata.viz import write_pages_dashboard  # noqa: E402
 
@@ -113,16 +113,33 @@ def main(argv=None) -> int:
         return 1
 
     print(f"[subway] {len(MONITORED_STATIONS)}개 주요역 도착정보 수집 중...", flush=True)
-    subway_responses = fetch_many_station_arrivals(MONITORED_STATIONS, subway_key)
+    subway_responses = fetch_many_station_arrivals(
+        MONITORED_STATIONS,
+        subway_key,
+        on_error=lambda station, exc: print(
+            f"::warning::지하철 {station} 도착정보 수집 실패: {exc}", flush=True
+        ),
+    )
     subway_ok = sum(1 for station in MONITORED_STATIONS if subway_responses.get(station))
     min_subway_stations = 6
-    if subway_ok < min_subway_stations:
+    subway_data, subway_status = resolve_subway_data(
+        subway_responses,
+        existing_dashboard.get("subway"),
+        min_stations=min_subway_stations,
+    )
+    if subway_data is None:
         print(
             f"::error::지하철 수집 품질 검증 실패: {subway_ok}/{len(MONITORED_STATIONS)}개 역 "
             f"(최소 {min_subway_stations}개 필요). 기존 대시보드를 보존합니다."
         )
         return 1
-    subway_data = build_subway_dashboard_data(subway_responses)
+    if subway_status == "reused":
+        print(
+            f"::warning::지하철 수집 품질 미달({subway_ok}/{len(MONITORED_STATIONS)}개 역, 최소 {min_subway_stations}개 필요). "
+            f"기존 지하철 데이터({subway_data.get('updated_at') or '시각 미상'} 기준)를 유지하고 "
+            "나머지 대시보드를 갱신합니다.",
+            flush=True,
+        )
 
     print("[mobility] 서울 전역 따릉이·시영주차장 실시간 정보 수집 중...", flush=True)
     try:
@@ -215,7 +232,8 @@ def main(argv=None) -> int:
     Path(args.docs, ".nojekyll").touch()
     print(
         f"[OK] 도시 {ok}/{len(ALL_AREAS)}개 지역·지하철 "
-        f"{subway_ok}/{len(MONITORED_STATIONS)}개 역·따릉이 {len(bike_rows)}개 대여소·"
+        f"{subway_ok}/{len(MONITORED_STATIONS)}개 역({'기존 데이터 유지' if subway_status == 'reused' else '신규'})·"
+        f"따릉이 {len(bike_rows)}개 대여소·"
         f"시영주차장 {len(parking_rows)}곳·생활인구 {len(population_rows)}개 행정동 "
         f"·유입 생활인구 {movement_data['reference_date']} 기준 → {idx}, {data}"
     )

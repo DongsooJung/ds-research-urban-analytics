@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 BASE_URL = "http://swopenAPI.seoul.go.kr/api/subway"
 SERVICE = "realtimeStationArrival"
@@ -60,26 +61,41 @@ def fetch_station_arrivals(
     api_key: str | None = None,
     limit: int = 6,
     timeout: float = 20.0,
+    tries: int = 2,
+    backoff: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """한 역의 실시간 도착정보를 반환한다."""
+    """한 역의 실시간 도착정보를 반환한다.
+
+    일시적 네트워크 오류·빈 응답은 `backoff` 간격을 늘려 가며 최대 `tries`번 시도한다.
+    """
     request = urllib.request.Request(
         build_arrival_url(station, api_key, limit),
         headers={"Accept": "application/json", "User-Agent": "stargateedu-dashboard/1.0"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception as exc:  # noqa: BLE001 - 네트워크/응답 오류 통합
-        raise SubwayAPIError(f"{station} 도착정보 요청 실패: {exc}") from exc
+    attempts = max(1, tries)
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
 
-    error = payload.get("errorMessage") or {}
-    if error.get("code") not in (None, "INFO-000"):
-        raise SubwayAPIError(f"{station}: {error.get('code')} {error.get('message', '')}".strip())
+            error = payload.get("errorMessage") or {}
+            if error.get("code") not in (None, "INFO-000"):
+                raise SubwayAPIError(
+                    f"{station}: {error.get('code')} {error.get('message', '')}".strip()
+                )
 
-    arrivals = payload.get("realtimeArrivalList")
-    if not isinstance(arrivals, list):
-        raise SubwayAPIError(f"{station}: realtimeArrivalList 없음")
-    return arrivals
+            arrivals = payload.get("realtimeArrivalList")
+            if not isinstance(arrivals, list):
+                raise SubwayAPIError(f"{station}: realtimeArrivalList 없음")
+            return arrivals
+        except Exception as exc:  # noqa: BLE001 - 네트워크/응답 오류 통합
+            last_error = exc
+            if attempt < attempts:
+                time.sleep(backoff * attempt)
+    if isinstance(last_error, SubwayAPIError):
+        raise last_error
+    raise SubwayAPIError(f"{station} 도착정보 요청 실패: {last_error}") from last_error
 
 
 def fetch_many_station_arrivals(
@@ -87,20 +103,27 @@ def fetch_many_station_arrivals(
     api_key: str | None = None,
     limit: int = 6,
     max_workers: int = 4,
+    tries: int = 2,
+    backoff: float = 1.0,
+    on_error: Callable[[str, SubwayAPIError], None] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """여러 역을 병렬 호출하고 실패 역은 제외한다."""
+    """여러 역을 병렬 호출하고 실패 역은 제외한다. 실패한 역은 `on_error`로 알린다."""
     station_list = list(stations)
     output: dict[str, list[dict[str, Any]]] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
-            executor.submit(fetch_station_arrivals, station, api_key, limit): station
+            executor.submit(
+                fetch_station_arrivals, station, api_key, limit, tries=tries, backoff=backoff
+            ): station
             for station in station_list
         }
         for future in as_completed(futures):
             station = futures[future]
             try:
                 output[station] = future.result()
-            except SubwayAPIError:
+            except SubwayAPIError as exc:
+                if on_error is not None:
+                    on_error(station, exc)
                 continue
     return output
 
@@ -115,6 +138,24 @@ def _seconds(value: Any) -> int | None:
 
 def _line_name(line_id: str) -> str:
     return LINE_NAMES.get(line_id, f"노선 {line_id}")
+
+
+def resolve_subway_data(
+    responses: dict[str, list[dict[str, Any]]],
+    existing: dict[str, Any] | None = None,
+    min_stations: int = 6,
+) -> tuple[dict[str, Any] | None, str]:
+    """수집 결과가 품질 기준을 넘으면 새 데이터를, 아니면 기존 지하철 데이터를 고른다.
+
+    반환값은 (지하철 데이터, 상태)이며 상태는 "fresh", "reused", "missing" 중 하나다.
+    운행 종료 시간대(새벽)처럼 도착정보가 비는 때는 "reused"로 기존 값을 유지한다.
+    """
+    ok = sum(1 for station in MONITORED_STATIONS if responses.get(station))
+    if ok >= min_stations:
+        return build_subway_dashboard_data(responses), "fresh"
+    if isinstance(existing, dict) and existing.get("station_count"):
+        return existing, "reused"
+    return None, "missing"
 
 
 def build_subway_dashboard_data(
